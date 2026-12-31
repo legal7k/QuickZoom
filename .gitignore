@@ -1,0 +1,7 @@
+build/
+*.dll
+*.asi
+*.log
+*.ini
+*.zip
+.vs/

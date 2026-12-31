@@ -1,0 +1,532 @@
+// x3GPS's menu: a small panel drawn over the game's window, opened with a key (Home unless
+// x3gps.ini says otherwise) and driven by the keyboard. Its options are the lines of kRows, in tabs.
+//
+// shortcut: the panel is a borderless always-on-top window laid over the game's, not something drawn
+// into the game's own frames, so a capture of the game alone does not show it. Draw it in the swap
+// chain's Present if it has to be in recordings.
+#include "x3gps.hpp"
+#include "x3console.h" // x3Console's commands and buttons; does nothing when it is not installed
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <iterator>
+
+#include <objidl.h> // gdiplus.h needs it
+#include <gdiplus.h>
+
+namespace {
+
+constexpr COLORREF kBack = RGB(8, 10, 14), kAccent = RGB(0, 140, 255), kText = RGB(235, 240, 248), kDim = RGB(130, 142, 160);
+constexpr COLORREF kChosen = RGB(12, 36, 62), kTrack = RGB(44, 52, 66), kIdle = RGB(92, 102, 118); // the row chosen, a control's empty part, a row that does nothing now
+// At a 1080-line game window. The panel is as tall as its fullest tab, so it does not jump between tabs.
+constexpr int kWidth = 500, kHeader = 44, kTabBar = 38, kRowHeight = 40, kHelp = 58, kFooter = 32, kLeft = 20, kRight = 16;
+
+const wchar_t* const kToggles[] = {L"ignore_one_way", L"best_side", L"shortest_distance"};
+const int kToggleDefaults[] = {1, 1, 0};
+
+// A preset is the three switches at once, in kToggles' order.
+struct Preset {
+    const wchar_t* name;
+    int values[3];
+};
+constexpr Preset kPresets[] = {
+    {L"Default", {0, 0, 0}}, // the game's own routes
+    {L"Smart", {1, 1, 0}},
+    {L"Shortest", {1, 1, 1}},
+    {L"Legal", {0, 1, 0}},
+};
+constexpr int kPresetCount = static_cast<int>(std::size(kPresets));
+const wchar_t* const kPresetNames[] = {kPresets[0].name, kPresets[1].name, kPresets[2].name, kPresets[3].name};
+const wchar_t* const kHighways[] = {L"Off", L"Bicycles, scooters", L"Always"};
+// The arrows' colours, in the order of arrows.inc's kArrowColours, and roughly how each looks: the
+// game's own colours are its to change (colour-blind settings).
+const wchar_t* const kArrowColours[] = {L"Route", L"White", L"Yellow", L"Orange", L"Red", L"Pink", L"Purple", L"Blue", L"Green", L"Race pink"};
+constexpr COLORREF kArrowLooks[] = {RGB(168, 84, 243), RGB(240, 240, 240), RGB(240, 200, 80), RGB(255, 133, 85), RGB(224, 50, 50),
+                                    RGB(255, 142, 200), RGB(132, 102, 226), RGB(93, 182, 229), RGB(114, 204, 114), RGB(255, 60, 170)};
+constexpr int kArrowColourCount = static_cast<int>(std::size(kArrowColours));
+static_assert(std::size(kArrowLooks) == std::size(kArrowColours));
+
+const wchar_t* const kTabs[] = {L"Routes", L"Arrows", L"Turns", L"Minimap"};
+constexpr int kTabCount = static_cast<int>(std::size(kTabs));
+
+// The menu's options: a new one is a line here, and x3Console's "gps" command has it too. With
+// `choices` the value is one of those names, without and `most` 1 it is a switch, else a number.
+struct Row {
+    int tab;
+    const wchar_t* label;
+    const wchar_t* help;    // at most two lines under the rows
+    const wchar_t* setting; // its name in x3gps.ini; null is the preset
+    int otherwise, least, most, step;
+    const wchar_t* const* choices;
+    const wchar_t* unit;
+    const wchar_t* needs; // the switch, on when not set, without which this one does nothing
+};
+constexpr Row kRows[] = {
+    {0, L"Preset", L"Sets the three switches below together. Default leaves routes to the game.", nullptr, 1, 0, kPresetCount - 1, 1, kPresetNames, nullptr, nullptr},
+    {0, L"Wrong-way roads", L"Routes may go against one-way streets.", L"ignore_one_way", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {0, L"Better side of the pin", L"Goes to a spot a few metres from your pin when the way there is much shorter.", L"best_side", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {0, L"Shortest distance", L"Plans by metres. Off plans by time, as the game does.", L"shortest_distance", 0, 0, 1, 1, nullptr, nullptr, nullptr},
+    {0, L"Avoid highways", L"Keeps routes off highways, unless there is no other way.", L"avoid_highways", 1, 0, 2, 1, kHighways, nullptr, nullptr},
+    {1, L"Route arrows", L"Arrows on the road along your route, while you drive.", L"arrows", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {1, L"Colour", L"The arrows' colour. Route is the colour of the minimap's line.", L"arrows_colour", 7, 0, kArrowColourCount - 1, 1, kArrowColours, nullptr, nullptr},
+    {1, L"Spacing", L"From one arrow to the next. Wider spacing lets them reach further.", L"arrows_spacing", 5, 3, 10, 1, nullptr, L" m", L"arrows"},
+    {1, L"Distance", L"How far ahead the arrows reach. At 5 m spacing the game has enough for 320 m.", L"arrows_distance", 200, 50, 600, 50, nullptr, L" m", L"arrows"},
+    {1, L"Pulse", L"A wave runs along the arrows, away from you. Off keeps them still.", L"arrows_pulse", 1, 0, 1, 1, nullptr, nullptr, L"arrows"},
+    {1, L"On mission routes", L"Arrows along a mission's route too, when you have no waypoint of your own.", L"arrows_mission", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {1, L"Mission colour", L"The arrows' colour on a mission's route.", L"arrows_mission_colour", 9, 0, kArrowColourCount - 1, 1, kArrowColours, nullptr, nullptr},
+    {2, L"Floating arrows", L"Arrows in the air over the turns ahead.", L"turn_signs", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {2, L"Automatic turn signals", L"Your vehicle signals by itself before a turn on the route.", L"turn_signals", 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {3, L"Zoom on foot", L"100% is the game's own. Higher is closer, lower shows more of the map.", L"minimap_zoom", 100, 30, 300, 10, nullptr, L"%", nullptr},
+    {3, L"Zoom while driving", L"100% is the game's own. Higher is closer, lower shows more of the map.", L"minimap_zoom_driving", 100, 30, 300, 10, nullptr, L"%", nullptr},
+};
+
+constexpr int rows_in(int tab)
+{
+    int count = 0;
+    for (const Row& row : kRows)
+        count += row.tab == tab;
+    return count;
+}
+constexpr int most_rows()
+{
+    int most = 0;
+    for (int t = 0; t < kTabCount; ++t)
+        most = max(most, rows_in(t));
+    return most;
+}
+constexpr int kHeight = kHeader + kTabBar + most_rows() * kRowHeight + kHelp + kFooter;
+
+HWND g_panel = nullptr;
+bool g_open = false;
+int g_tab = 0, g_row = 0; // the row counts within the tab
+UINT g_open_key = VK_HOME;
+
+int get(const wchar_t* name, int otherwise) { return static_cast<int>(GetPrivateProfileIntW(L"x3gps", name, otherwise, x3gps_ini())); }
+void set(const wchar_t* name, int value)
+{
+    wchar_t text[16];
+    std::swprintf(text, std::size(text), L"%d", value);
+    WritePrivateProfileStringW(L"x3gps", name, text, x3gps_ini());
+}
+
+// Which preset the switches are, or -1.
+int preset()
+{
+    for (int p = 0; p < kPresetCount; ++p) {
+        bool same = true;
+        for (int i = 0; i < 3; ++i)
+            same = same && (get(kToggles[i], kToggleDefaults[i]) != 0) == (kPresets[p].values[i] != 0);
+        if (same)
+            return p;
+    }
+    return -1;
+}
+
+// The nth row of a tab.
+const Row& row_at(int tab, int n)
+{
+    for (const Row& row : kRows)
+        if (row.tab == tab && n-- == 0)
+            return row;
+    return kRows[0];
+}
+
+bool is_switch(const Row& row) { return !row.choices && row.most == 1; }
+
+// The row's value; the preset's is -1 when the switches match none.
+int value_of(const Row& row)
+{
+    if (!row.setting)
+        return preset();
+    const int value = get(row.setting, row.otherwise);
+    if (is_switch(row))
+        return value != 0;
+    return row.choices && (value < row.least || value > row.most) ? row.otherwise : value;
+}
+
+void choose_preset(int p)
+{
+    for (int i = 0; i < 3; ++i)
+        set(kToggles[i], kPresets[p].values[i]);
+}
+
+// Left (-1), right or Enter (1). Names and switches go round at the ends, numbers stop there.
+void change(const Row& row, int by)
+{
+    const int now = value_of(row), count = row.most + 1;
+    if (!row.setting) {
+        choose_preset(now < 0 ? 0 : (now + by + count) % count);
+    } else if (row.choices || is_switch(row)) {
+        set(row.setting, (now + by + count) % count);
+    } else { // to the next multiple of the step, from wherever x3gps.ini or the console put it
+        const int to = (by < 0 ? (now + row.step - 1) / row.step - 1 : now / row.step + 1) * row.step;
+        set(row.setting, min(max(to, row.least), row.most));
+    }
+}
+
+// The game's window: the largest visible top-level one of this process.
+HWND game_window()
+{
+    struct Found {
+        HWND window;
+        long long area;
+    } found{};
+    EnumWindows(
+        [](HWND window, LPARAM out) -> BOOL {
+            DWORD process = 0;
+            GetWindowThreadProcessId(window, &process);
+            RECT r;
+            if (process != GetCurrentProcessId() || window == g_panel || !IsWindowVisible(window) || !GetClientRect(window, &r))
+                return TRUE;
+            auto& best = *reinterpret_cast<Found*>(out);
+            if (const long long area = static_cast<long long>(r.right) * r.bottom; area > best.area)
+                best = {window, area};
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    return found.window;
+}
+
+bool game_in_front()
+{
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+
+// Sizes follow the game window's height. Returns the scale in 1/1000.
+int place()
+{
+    RECT client{};
+    POINT corner{};
+    const HWND game = game_window();
+    if (!game || !GetClientRect(game, &client) || !ClientToScreen(game, &corner))
+        return 1000;
+    const int scale = max(600, MulDiv(client.bottom, 1000, 1080));
+    SetWindowPos(g_panel, HWND_TOPMOST, corner.x + MulDiv(48, scale, 1000), corner.y + MulDiv(180, scale, 1000), MulDiv(kWidth, scale, 1000),
+                 MulDiv(kHeight, scale, 1000), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return scale;
+}
+
+void show(bool open)
+{
+    g_open = open;
+    if (open) {
+        place();
+        SetTimer(g_panel, 1, 250, nullptr);
+        InvalidateRect(g_panel, nullptr, FALSE);
+    } else {
+        KillTimer(g_panel, 1);
+        ShowWindow(g_panel, SW_HIDE);
+    }
+}
+
+void key_name(UINT key, wchar_t* out, int size)
+{
+    LONG scan = static_cast<LONG>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
+    if (key >= VK_PRIOR && key <= VK_DELETE)
+        scan |= 1 << 24; // the navigation keys are "extended": without this Home reads as "Num 7"
+    if (!GetKeyNameTextW(scan, out, size))
+        std::swprintf(out, size, L"key %u", key);
+}
+
+Gdiplus::Color solid(COLORREF c) { return {GetRValue(c), GetGValue(c), GetBValue(c)}; }
+
+// Draws the whole panel, `all` being its size.
+void draw(HDC dc, const RECT& all)
+{
+    const int scale = MulDiv(all.right, 1000, kWidth);
+    auto px = [scale](int v) { return MulDiv(v, scale, 1000); };
+    auto font = [&](int size, int weight, bool italic) {
+        return CreateFontW(-px(size), 0, 0, 0, weight, italic, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    };
+    const HFONT title = font(22, FW_BOLD, true), body = font(17, FW_SEMIBOLD, false), small_font = font(15, FW_SEMIBOLD, false);
+    const HGDIOBJ old_font = SelectObject(dc, body);
+    SetBkMode(dc, TRANSPARENT);
+
+    auto fill = [&](int left, int top, int right, int bottom, COLORREF colour) {
+        const RECT r{left, top, right, bottom};
+        SetDCBrushColor(dc, colour);
+        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    };
+    // A box leaning as x3's title does, its edges smoothed, which plain GDI cannot.
+    auto slant = [&](int left, int top, int right, int bottom, COLORREF colour) {
+        const int lean = (bottom - top) / 3;
+        const Gdiplus::Point corners[] = {{left + lean, top}, {right, top}, {right - lean, bottom}, {left, bottom}};
+        Gdiplus::Graphics on(dc);
+        on.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        const Gdiplus::SolidBrush brush(solid(colour));
+        on.FillPolygon(&brush, corners, 4);
+    };
+    auto width = [&](const wchar_t* words) {
+        SIZE size{};
+        GetTextExtentPoint32W(dc, words, static_cast<int>(std::wcslen(words)), &size);
+        return static_cast<int>(size.cx);
+    };
+    auto text = [&](const wchar_t* words, int left, int top, int right, int bottom, COLORREF colour, UINT how) {
+        RECT r{left, top, right, bottom};
+        SetTextColor(dc, colour);
+        DrawTextW(dc, words, -1, &r, how | DT_NOPREFIX | (how & DT_WORDBREAK ? 0 : DT_SINGLELINE | DT_VCENTER));
+    };
+
+    const int left = px(kLeft), right = all.right - px(kRight), tabs = px(kHeader), rows = px(kHeader + kTabBar);
+    fill(0, 0, all.right, all.bottom, kBack); // the x3 look: black, square, a blue edge
+    fill(0, 0, px(4), all.bottom, kAccent);
+
+    SelectObject(dc, title);
+    text(L"x3GPS", left, 0, right, tabs, kAccent, DT_LEFT);
+    SelectObject(dc, small_font);
+    text(TEXT(X3GPS_VERSION), left, 0, right, tabs, kDim, DT_RIGHT);
+
+    // The tabs, between the keys that change them.
+    const int key = px(22), key_top = tabs + px(7), first = left + key + px(8), last = right - key - px(8);
+    slant(left, key_top, left + key, key_top + key, kTrack);
+    text(L"Q", left, key_top, left + key, key_top + key, kText, DT_CENTER);
+    slant(right - key, key_top, right, key_top + key, kTrack);
+    text(L"E", right - key, key_top, right, key_top + key, kText, DT_CENTER);
+    fill(px(4), rows - px(1), all.right, rows, kTrack);
+    SelectObject(dc, body);
+    for (int t = 0; t < kTabCount; ++t) {
+        const int from = first + (last - first) * t / kTabCount, to = first + (last - first) * (t + 1) / kTabCount;
+        text(kTabs[t], from, tabs, to, rows - px(3), t == g_tab ? kText : kDim, DT_CENTER);
+        if (t == g_tab)
+            fill(from, rows - px(3), to, rows, kAccent);
+    }
+
+    for (int n = 0; n < rows_in(g_tab); ++n) {
+        const Row& row = row_at(g_tab, n);
+        const int top = rows + px(n * kRowHeight), bottom = rows + px((n + 1) * kRowHeight), middle = (top + bottom) / 2;
+        const bool chosen = n == g_row, idle = row.needs && !get(row.needs, 1);
+        const COLORREF lit = idle ? kIdle : kAccent;
+        const int value = value_of(row);
+        if (chosen)
+            fill(px(4), top, all.right, bottom, kChosen);
+        text(row.label, left, top, right, bottom, idle ? kIdle : kText, DT_LEFT);
+
+        if (is_switch(row)) {
+            const int start = right - px(46), half = px(10);
+            slant(start, middle - half, right, middle + half, value ? lit : kTrack);
+            const int knob = value ? right - px(24) : start + px(3);
+            slant(knob, middle - half + px(3), knob + px(21), middle + half - px(3), value ? kText : kDim);
+        } else if (row.choices && row.most < 4) { // few enough to show them all
+            SelectObject(dc, small_font);
+            int x = right;
+            for (int c = row.most; c >= 0; --c) {
+                const int wide = width(row.choices[c]) + px(22);
+                if (c == value)
+                    slant(x - wide, middle - px(13), x, middle + px(13), lit);
+                text(row.choices[c], x - wide, top, x, bottom, c == value ? RGB(0, 0, 0) : kDim, DT_CENTER);
+                x -= wide;
+            }
+            SelectObject(dc, body);
+        } else if (row.choices) {
+            text(L"›", left, top, right, bottom, chosen ? kText : kIdle, DT_RIGHT);
+            const int name_right = right - px(16), name_left = name_right - width(row.choices[value]);
+            text(row.choices[value], left, top, name_right, bottom, idle ? kIdle : kText, DT_RIGHT);
+            slant(name_left - px(32), middle - px(7), name_left - px(8), middle + px(7), kArrowLooks[value]);
+            text(L"‹", left, top, name_left - px(40), bottom, chosen ? kText : kIdle, DT_RIGHT);
+        } else {
+            wchar_t number[24];
+            std::swprintf(number, std::size(number), L"%d%ls", value, row.unit);
+            text(number, left, top, right, bottom, idle ? kIdle : kText, DT_RIGHT);
+            const int start = right - px(210), end = right - px(62);
+            const int at = start + MulDiv(end - start, min(max(value, row.least), row.most) - row.least, row.most - row.least);
+            fill(start, middle - px(2), end, middle + px(2), kTrack);
+            fill(start, middle - px(2), at, middle + px(2), lit);
+            slant(at - px(5), middle - px(8), at + px(5), middle + px(8), idle ? kIdle : kText);
+        }
+    }
+
+    // What the chosen row does, then the keys.
+    const Row& chosen = row_at(g_tab, g_row);
+    const int foot = all.bottom - px(kFooter), help = foot - px(kHelp);
+    fill(px(4), help, all.right, help + px(1), kTrack);
+    SelectObject(dc, small_font);
+    wchar_t about[200];
+    std::swprintf(about, std::size(about), L"%ls%ls", !chosen.setting && preset() < 0 ? L"Now a mix of your own. " : L"", chosen.help);
+    for (const Row& row : kRows)
+        if (chosen.needs && row.setting && !std::wcscmp(row.setting, chosen.needs) && !value_of(row))
+            std::swprintf(about, std::size(about), L"Does nothing while %ls is off.", row.label);
+    text(about, left, help + px(9), right, foot, kText, DT_LEFT | DT_WORDBREAK);
+    wchar_t open[32], hint[96];
+    key_name(g_open_key, open, static_cast<int>(std::size(open)));
+    std::swprintf(hint, std::size(hint), L"↑↓ move     ←→ change     Q E tabs     %ls close", open);
+    text(hint, left, foot, right, all.bottom - px(4), kDim, DT_LEFT);
+
+    SelectObject(dc, old_font);
+    DeleteObject(title);
+    DeleteObject(body);
+    DeleteObject(small_font);
+}
+
+void paint(HDC screen)
+{
+    RECT all;
+    GetClientRect(g_panel, &all);
+    const HDC dc = CreateCompatibleDC(screen); // drawn off screen, then copied: no flicker
+    const HBITMAP bitmap = CreateCompatibleBitmap(screen, all.right, all.bottom);
+    const HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+    draw(dc, all);
+    BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+LRESULT CALLBACK panel_proc(HWND window, UINT message, WPARAM w, LPARAM l)
+{
+    if (message == WM_PAINT) {
+        PAINTSTRUCT ps;
+        paint(BeginPaint(window, &ps));
+        EndPaint(window, &ps);
+        return 0;
+    }
+    if (message == WM_APP) { // x3Console's button, from its thread
+        show(!g_open);
+        return 0;
+    }
+    if (message == WM_TIMER) { // follow the game's window, and go when it is no longer in front
+        if (!game_in_front())
+            show(false);
+        else
+            place();
+        return 0;
+    }
+    return DefWindowProcW(window, message, w, l);
+}
+
+// A letter meant for the game's menu, not for x3Console's line or a Windows key's shortcut.
+bool letter_is_ours()
+{
+    return !IsWindowVisible(FindWindowW(L"x3Console", nullptr)) && GetAsyncKeyState(VK_LWIN) >= 0 && GetAsyncKeyState(VK_RWIN) >= 0;
+}
+
+// Every key press of the system passes here while the game runs; only the game's own are looked at.
+// Keys the menu uses are kept from the game, so the arrows do not also steer.
+LRESULT CALLBACK keys(int code, WPARAM w, LPARAM l)
+{
+    const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(l);
+    if (code != HC_ACTION || (w != WM_KEYDOWN && w != WM_SYSKEYDOWN) || !game_in_front())
+        return CallNextHookEx(nullptr, code, w, l);
+    if (key.vkCode == g_open_key) {
+        g_open_key = static_cast<UINT>(get(L"open_key", VK_HOME)); // a new key takes effect at the next press of the old one
+        show(!g_open);
+        return 1;
+    }
+    if (!g_open)
+        return CallNextHookEx(nullptr, code, w, l);
+    switch (key.vkCode) {
+    case VK_UP: g_row = (g_row + rows_in(g_tab) - 1) % rows_in(g_tab); break;
+    case VK_DOWN: g_row = (g_row + 1) % rows_in(g_tab); break;
+    case VK_LEFT: change(row_at(g_tab, g_row), -1); break;
+    case VK_RIGHT:
+    case VK_RETURN: change(row_at(g_tab, g_row), 1); break;
+    case 'Q':
+    case 'E':
+        if (!letter_is_ours())
+            return CallNextHookEx(nullptr, code, w, l);
+        g_tab = (g_tab + (key.vkCode == 'E' ? 1 : kTabCount - 1)) % kTabCount;
+        g_row = 0;
+        break;
+    case VK_BACK:
+    case VK_ESCAPE: show(false); return 1;
+    default: return CallNextHookEx(nullptr, code, w, l);
+    }
+    InvalidateRect(g_panel, nullptr, FALSE);
+    return 1;
+}
+
+void say(const char* format, ...)
+{
+    char text[160];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    x3console_print("x3gps", text);
+}
+
+// "gps menu" opens or closes the menu, "gps" lists the settings, "gps <setting>" shows one, "gps <setting> <value>" sets it, "gps preset <name>" the three switches.
+// Runs on x3Console's thread: it only writes x3gps.ini, which the game's side reads as the menu's changes.
+void gps_command(const char* args, void*)
+{
+    char word[32] = "", what[32] = "";
+    const int got = std::sscanf(args, "%31s %31s", word, what);
+    wchar_t name[32], value[32];
+    std::swprintf(name, std::size(name), L"%hs", word);
+    std::swprintf(value, std::size(value), L"%hs", what);
+    if (!_wcsicmp(name, L"menu")) { // the menu belongs to its own thread
+        PostMessageW(g_panel, WM_APP, 0, 0);
+        return;
+    }
+    if (got < 1 || !_wcsicmp(name, L"preset")) {
+        bool found = false;
+        for (int p = 0; got == 2 && p < kPresetCount; ++p)
+            if (!_wcsicmp(value, kPresets[p].name)) {
+                found = true;
+                choose_preset(p);
+            }
+        if (got == 2 && !found)
+            say("\x1b[31mno preset named %s\x1b[0m", what);
+        const int now = preset();
+        say("preset = %ls  \x1b[2m(default, smart, shortest, legal)\x1b[0m", now < 0 ? L"custom" : kPresets[now].name);
+    }
+    bool known = got < 1 || !_wcsicmp(name, L"preset");
+    for (const Row& s : kRows) {
+        if (!s.setting || (got >= 1 && _wcsicmp(name, s.setting)))
+            continue;
+        known = true;
+        if (got == 2) {
+            char* end = nullptr;
+            const long to = std::strtol(what, &end, 10);
+            if (end == what || *end) // "gps arrows on" would otherwise read as 0 and turn them off
+                say("\x1b[31m%s is not a number\x1b[0m", what);
+            else
+                set(s.setting, to < s.least ? s.least : to > s.most ? s.most : static_cast<int>(to));
+        }
+        say("%ls = %d  \x1b[2m(%d to %d)\x1b[0m", s.setting, get(s.setting, s.otherwise), s.least, s.most);
+    }
+    if (!known)
+        say("\x1b[31mno setting named %s\x1b[0m: type gps for the list", word);
+    InvalidateRect(g_panel, nullptr, FALSE);
+}
+
+void menu_button(const char*, void*) { PostMessageW(g_panel, WM_APP, 0, 0); }
+
+DWORD WINAPI menu_thread(void* self)
+{
+    ULONG_PTR shapes = 0;
+    const Gdiplus::GdiplusStartupInput shapes_input;
+    Gdiplus::GdiplusStartup(&shapes, &shapes_input, nullptr);
+    WNDCLASSW type{};
+    type.lpfnWndProc = &panel_proc;
+    type.hInstance = static_cast<HINSTANCE>(self);
+    type.lpszClassName = L"x3GPS";
+    RegisterClassW(&type);
+    // Never takes the focus or the mouse: the game stays the window in front.
+    g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, type.lpszClassName,
+                              L"x3GPS", WS_POPUP, 0, 0, kWidth, kHeight, nullptr, nullptr, type.hInstance, nullptr);
+    if (!g_panel)
+        return 0;
+    SetLayeredWindowAttributes(g_panel, 0, 238, LWA_ALPHA);
+    x3console_register("gps", "[setting] [value]", "x3GPS: lists its settings, shows or sets one (gps preset smart), or opens its menu (gps menu)", &gps_command, nullptr);
+    x3console_add_button("x3gps", "Open the menu", &menu_button, nullptr);
+    g_open_key = static_cast<UINT>(get(L"open_key", VK_HOME));
+    const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, &keys, static_cast<HINSTANCE>(self), 0);
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0)
+        DispatchMessageW(&message);
+    if (hook)
+        UnhookWindowsHookEx(hook);
+    return 0;
+}
+
+} // namespace
+
+void x3gps_menu(HINSTANCE self)
+{
+    if (HANDLE thread = CreateThread(nullptr, 0, &menu_thread, self, 0, nullptr))
+        CloseHandle(thread);
+}
